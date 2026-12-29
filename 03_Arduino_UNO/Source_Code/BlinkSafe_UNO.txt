@@ -1,0 +1,196 @@
+/*
+  BlinkSafe - Arduino UNO implementation
+  Serial commands (115200 baud):
+  0=OFF, 1=NORMAL, 2=SEQUENTIAL, 3=ALTERNATE, 4=LEFT,
+  5=RIGHT, 6=HAZARD, 7=RUNNING; S=50..2000 sets interval in ms.
+*/
+#include <Arduino.h>
+
+const uint8_t LED_COUNT = 10;
+const uint8_t ledPins[LED_COUNT] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+const uint8_t LEFT_COUNT = 5;
+const uint8_t leftIndices[LEFT_COUNT] = {0, 1, 2, 3, 4};
+const uint8_t rightIndices[LEFT_COUNT] = {5, 6, 7, 8, 9};
+
+enum PatternMode : uint8_t {
+  MODE_OFF = 0, MODE_NORMAL, MODE_SEQUENTIAL, MODE_ALTERNATE,
+  MODE_LEFT, MODE_RIGHT, MODE_HAZARD, MODE_RUNNING
+};
+
+PatternMode currentMode = MODE_OFF;
+uint32_t intervalMs = 300;
+uint32_t previousStepMs = 0;
+uint8_t phase = 0;
+uint8_t sequenceIndex = 0;
+String commandBuffer;
+
+void writeFrame(const bool frame[LED_COUNT]) {
+  for (uint8_t i = 0; i < LED_COUNT; ++i) {
+    digitalWrite(ledPins[i], frame[i] ? HIGH : LOW);
+  }
+}
+
+void clearFrame(bool frame[LED_COUNT]) {
+  for (uint8_t i = 0; i < LED_COUNT; ++i) frame[i] = false;
+}
+
+void allOff() {
+  bool frame[LED_COUNT];
+  clearFrame(frame);
+  writeFrame(frame);
+}
+
+void allOn() {
+  bool frame[LED_COUNT];
+  for (uint8_t i = 0; i < LED_COUNT; ++i) frame[i] = true;
+  writeFrame(frame);
+}
+
+void setIndices(const uint8_t *indices, uint8_t count) {
+  bool frame[LED_COUNT];
+  clearFrame(frame);
+  for (uint8_t i = 0; i < count; ++i) {
+    if (indices[i] < LED_COUNT) frame[indices[i]] = true;
+  }
+  writeFrame(frame);
+}
+
+void normalBlink(uint8_t step) { if (step) allOn(); else allOff(); }
+void sequentialBlink(uint8_t index) {
+  bool frame[LED_COUNT];
+  clearFrame(frame);
+  for (uint8_t i = 0; i <= index && i < LED_COUNT; ++i) frame[i] = true;
+  writeFrame(frame);
+}
+void alternateBlink(uint8_t step) {
+  bool frame[LED_COUNT];
+  clearFrame(frame);
+  for (uint8_t i = step ? 0 : 1; i < LED_COUNT; i += 2) frame[i] = true;
+  writeFrame(frame);
+}
+void leftIndicator(uint8_t step) { if (step) setIndices(leftIndices, LEFT_COUNT); else allOff(); }
+void rightIndicator(uint8_t step) { if (step) setIndices(rightIndices, LEFT_COUNT); else allOff(); }
+void hazardWarning(uint8_t step) { if (step) allOn(); else allOff(); }
+void runningLight(uint8_t index) {
+  bool frame[LED_COUNT];
+  clearFrame(frame);
+  frame[index] = true;
+  writeFrame(frame);
+}
+
+const char *modeName(PatternMode mode) {
+  static const char *names[] = {"OFF", "NORMAL", "SEQUENTIAL", "ALTERNATE",
+    "LEFT", "RIGHT", "HAZARD", "RUNNING"};
+  return names[(uint8_t)mode];
+}
+
+void setMode(PatternMode newMode) {
+  currentMode = newMode;
+  phase = 0;
+  sequenceIndex = 0;
+  previousStepMs = millis();
+  allOff();
+  Serial.print(F("Mode: "));
+  Serial.println(modeName(currentMode));
+}
+
+void processCommand(String command) {
+  command.trim();
+  command.toUpperCase();
+  if (command.length() == 0) return;
+
+  if (command.startsWith("S=")) {
+    long requested = command.substring(2).toInt();
+    if (requested >= 50 && requested <= 2000) {
+      intervalMs = (uint32_t)requested;
+      Serial.print(F("Interval: "));
+      Serial.print(intervalMs);
+      Serial.println(F(" ms"));
+    } else {
+      Serial.println(F("Invalid interval. Use S=50..2000"));
+    }
+    return;
+  }
+
+  if (command.length() == 1 && command[0] >= '0' && command[0] <= '7') {
+    setMode((PatternMode)(command[0] - '0'));
+  } else if (command == "HELP" || command == "?") {
+    Serial.println(F("0 OFF | 1 NORMAL | 2 SEQUENTIAL | 3 ALTERNATE | "
+                     "4 LEFT | 5 RIGHT | 6 HAZARD | 7 RUNNING | S=ms"));
+  } else {
+    Serial.println(F("Unknown command. Send HELP."));
+  }
+}
+
+void readSerialCommands() {
+  while (Serial.available() > 0) {
+    char incoming = (char)Serial.read();
+    if (incoming == '\\n' || incoming == '\\r') {
+      if (commandBuffer.length() > 0) {
+        processCommand(commandBuffer);
+        commandBuffer = "";
+      }
+    } else if (commandBuffer.length() < 32) {
+      commandBuffer += incoming;
+    } else {
+      commandBuffer = "";
+      Serial.println(F("Command too long; buffer cleared."));
+    }
+  }
+}
+
+void updatePattern(uint32_t now) {
+  if (currentMode == MODE_OFF || (uint32_t)(now - previousStepMs) < intervalMs) return;
+  previousStepMs = now;
+
+  switch (currentMode) {
+    case MODE_NORMAL:
+      phase ^= 1;
+      normalBlink(phase);
+      break;
+    case MODE_SEQUENTIAL:
+      sequentialBlink(sequenceIndex);
+      sequenceIndex = (sequenceIndex + 1) % LED_COUNT;
+      break;
+    case MODE_ALTERNATE:
+      phase ^= 1;
+      alternateBlink(phase);
+      break;
+    case MODE_LEFT:
+      phase ^= 1;
+      leftIndicator(phase);
+      break;
+    case MODE_RIGHT:
+      phase ^= 1;
+      rightIndicator(phase);
+      break;
+    case MODE_HAZARD:
+      phase ^= 1;
+      hazardWarning(phase);
+      break;
+    case MODE_RUNNING:
+      runningLight(sequenceIndex);
+      sequenceIndex = (sequenceIndex + 1) % LED_COUNT;
+      break;
+    case MODE_OFF:
+    default:
+      allOff();
+      break;
+  }
+}
+
+void setup() {
+  for (uint8_t i = 0; i < LED_COUNT; ++i) {
+    pinMode(ledPins[i], OUTPUT);
+    digitalWrite(ledPins[i], LOW);
+  }
+  Serial.begin(115200);
+  commandBuffer.reserve(32);
+  allOff();
+  Serial.println(F("BlinkSafe ready. Send HELP for command list."));
+}
+
+void loop() {
+  readSerialCommands();
+  updatePattern(millis());
+}
